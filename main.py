@@ -36,7 +36,7 @@ def run():
             return 1
         return launch_elevated()
     sys.argv[:] = [arg for arg in sys.argv if arg != ELEVATED_FLAG]
-    from azurplan.windows import enable_dpi_awareness
+    from azurplan.dpi import enable_dpi_awareness
     enable_dpi_awareness()
     from azurplan.app import main
     return main()

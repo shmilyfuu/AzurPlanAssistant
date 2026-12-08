@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from threading import Lock
+import logging
 import time
 
 import numpy as np
@@ -39,16 +40,20 @@ class WGCCapture:
         self.latest = None
         self.error = ""
         self.closed = False
-        self.capture = WindowsCapture(window_hwnd=hwnd, cursor_capture=False,
-                                      draw_border=None, minimum_update_interval=200)
+        self.border_request = "关闭"
+        self.geometry = None
 
-        @self.capture.event
         def on_frame_arrived(frame, capture_control):
             now = time.monotonic()
             try:
                 client = validate_window(hwnd, pid)
-                pixels = crop_client(frame.frame_buffer, client,
-                                     (dwm_bounds(hwnd), win32gui.GetWindowRect(hwnd)))
+                dwm = dwm_bounds(hwnd)
+                window = win32gui.GetWindowRect(hwnd)
+                pixels = crop_client(frame.frame_buffer, client, (dwm, window))
+                geometry = (frame.frame_buffer.shape[:2], client, dwm, window)
+                if geometry != self.geometry:
+                    self.geometry = geometry
+                    logging.info("WGC 原始帧(H,W)=%s 客户区(x,y,w,h)=%s DWM=%s 窗口=%s", *geometry)
                 with self.lock:
                     self.latest = Snapshot(pixels, now)
                     self.error = ""
@@ -57,12 +62,24 @@ class WGCCapture:
                     self.latest = None
                     self.error = str(exc)
 
-        @self.capture.event
         def on_closed():
             with self.lock:
                 self.closed = True
 
-        self.control = self.capture.start_free_threaded()
+        def start(border):
+            capture = WindowsCapture(window_hwnd=hwnd, cursor_capture=False,
+                                     draw_border=border, minimum_update_interval=200)
+            capture.event(on_frame_arrived)
+            capture.event(on_closed)
+            self.capture = capture
+            return capture.start_free_threaded()
+
+        try:
+            self.control = start(False)
+        except Exception as exc:
+            self.border_request = "系统默认"
+            logging.warning("WGC 关闭描边请求失败，使用系统默认：%s", exc)
+            self.control = start(None)
 
     def snapshot(self):
         with self.lock:

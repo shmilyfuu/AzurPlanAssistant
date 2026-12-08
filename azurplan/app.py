@@ -177,6 +177,8 @@ class App(QWidget):
             self.capture = cls(hwnd, pid)
             self.target = hwnd, pid
             self.log(f"连接 {self.backend.currentText()}，HWND={hwnd:#x}")
+            if isinstance(self.capture, WGCCapture):
+                self.log(f"WGC 描边设置请求：{self.capture.border_request}（实际显示由 Windows 决定）")
         except Exception as exc:
             self.log(f"连接失败：{exc}")
 
@@ -218,7 +220,8 @@ class App(QWidget):
                 self.test_button.setText("延时点击一次")
                 try:
                     before = foreground(target[0])
-                    click(*target, point, size, mode, hold)
+                    detail = click(*target, point, size, mode, hold)
+                    self.log(detail)
                     self.log(f"{mode} 点击消息已发送，坐标 {point}，前台 {before} → {foreground(target[0])}；请检查游戏是否响应")
                 except Exception as exc:
                     self.log(f"点击失败：{exc}")
