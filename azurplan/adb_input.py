@@ -134,13 +134,7 @@ class AndroidDisplay:
         return f"{self.name} | 显示器 {self.logical_id}{primary}"
 
 
-def parse_display_mapping(surface, display):
-    physical = {}
-    for line in surface.splitlines():
-        match = re.match(r"\s*Display\s+(\d+)\s+\(HWC display \d+\)", line)
-        if match:
-            name = re.search(r'displayName="([^"]*)"', line)
-            physical[match.group(1)] = name.group(1) if name else "Android"
+def logical_display_ids(display):
     logical = {}
     for line in display.splitlines():
         if "mBaseDisplayInfo=DisplayInfo{" not in line:
@@ -149,6 +143,17 @@ def parse_display_mapping(surface, display):
         unique = re.search(r'\buniqueId\s*[=:]?\s*"local:(\d+)"', line)
         if ident and unique:
             logical[unique.group(1)] = int(ident.group(1))
+    return logical
+
+
+def parse_display_mapping(surface, display):
+    physical = {}
+    for line in surface.splitlines():
+        match = re.match(r"\s*Display\s+(\d+)\s+\(HWC display \d+\)", line)
+        if match:
+            name = re.search(r'displayName="([^"]*)"', line)
+            physical[match.group(1)] = name.group(1) if name else "Android"
+    logical = logical_display_ids(display)
     displays = [
         AndroidDisplay(pid, logical[pid], name)
         for pid, name in physical.items() if pid in logical
@@ -177,8 +182,33 @@ class ADBCapture:
         self.stop = Event()
         self.latest = None
         self.error = ""
+        self.mapping_error = ""
+        self.mapping_checked_at = None
         self.worker = Thread(target=self._loop, name="ADB capture", daemon=True)
+        self.mapping_worker = Thread(target=self._check_mapping, name="ADB display", daemon=True)
+        self.mapping_worker.start()
         self.worker.start()
+
+    def _check_mapping(self):
+        while not self.stop.is_set():
+            try:
+                raw = run_adb(self.adb, "-s", self.serial, "shell", "dumpsys",
+                              "display").decode("utf-8", errors="replace")
+                logical = logical_display_ids(raw)
+                if not logical:
+                    raise RuntimeError("未能读取 Android 显示器映射")
+                if logical.get(self.display.physical_id) != self.display.logical_id:
+                    with self.lock:
+                        self.mapping_error = "ADB 显示器映射已变化，请重新连接并取点"
+                    return
+                with self.lock:
+                    self.mapping_checked_at = time.monotonic()
+                    self.mapping_error = ""
+            except Exception as exc:
+                with self.lock:
+                    self.mapping_error = f"ADB 显示器校验失败：{exc}"
+            if self.stop.wait(3.0):
+                return
 
     def _frame(self):
         png, stderr = run_adb(
@@ -218,8 +248,14 @@ class ADBCapture:
 
     def snapshot(self):
         with self.lock:
+            if self.mapping_error:
+                raise RuntimeError(self.mapping_error)
             if self.error:
                 raise RuntimeError(self.error)
+            if self.mapping_checked_at is None:
+                return None
+            if time.monotonic()-self.mapping_checked_at > 10:
+                raise RuntimeError("ADB 显示器校验已过期，请等待重新校验")
             return self.latest
 
     def tap(self, point, expected_size):
@@ -231,15 +267,12 @@ class ADBCapture:
         if (w, h) != expected_size or not (0 <= x < w and 0 <= y < h):
             raise RuntimeError("安卓画面尺寸或坐标已变化，请重新取点")
         start = time.monotonic()
-        displays = list_displays(self.adb, self.serial)
-        if not any(item.physical_id == self.display.physical_id
-                   and item.logical_id == self.display.logical_id for item in displays):
-            raise RuntimeError("ADB 显示器映射已变化，请重新连接并取点")
         run_adb(self.adb, "-s", self.serial, "shell", "input",
                 "-d", str(self.display.logical_id), "tap", str(x), str(y))
         return (f"ADB {self.serial} 显示器={self.display.logical_id} tap={point} 尺寸={w}x{h} "
-                f"耗时={(time.monotonic()-start)*1000:.0f}ms")
+                f"ADB tap 耗时={(time.monotonic()-start)*1000:.0f}ms")
 
     def close(self):
         self.stop.set()
         self.worker.join(timeout=9)
+        self.mapping_worker.join(timeout=9)

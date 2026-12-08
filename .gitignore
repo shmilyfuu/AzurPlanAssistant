@@ -7,3 +7,5 @@ update.local.json
 debug/
 /vendor/adb/adb.exe
 /vendor/adb/adb-*.tmp
+/settings.local.json
+/settings.local.json.*.tmp

@@ -15,6 +15,7 @@ from .capture import WGCCapture, MSSCapture
 from .windows import game_windows, validate_window, foreground, click
 from .maa_input import MaaSession
 from .adb_input import ADBCapture, find_adb, connect_device, list_displays
+from .local_settings import load_settings, save_settings, choose_display
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -86,22 +87,31 @@ class App(QWidget):
         self.last_test = None
         self.after_test = None
         self.last_status = None
+        self.adb_response = None
         self.preview = Preview()
         self.preview.picked.connect(self.pick)
         self.windows = QComboBox()
         self.backend = QComboBox()
         self.backend.addItems(["ADB", "WGC", "MSS"])
-        self.settings = QSettings("AzurPlanAssistant", "AzurPlanAssistant")
+        self.legacy_settings = QSettings("AzurPlanAssistant", "AzurPlanAssistant")
+        self.settings_error = None
+        try:
+            self.settings = load_settings()
+        except (OSError, ValueError) as exc:
+            self.settings = {}
+            self.settings_error = str(exc)
         self.adb_session = None
-        self.adb_address = QLineEdit(self.settings.value("adb/address", "127.0.0.1:16384", type=str))
-        self.adb_path = QLineEdit()
+        address = self.settings.get("adb_address") or self.legacy_settings.value(
+            "adb/address", "127.0.0.1:16384", type=str)
+        self.adb_address = QLineEdit(str(address))
+        self.adb_path = QLineEdit(str(self.settings.get("adb_path", "")))
         self.adb_path.setPlaceholderText("adb.exe 完整路径（留空使用内置 ADB）")
         self.adb_display = QComboBox()
         self.adb_display.setPlaceholderText("连接后选择显示器")
         self.adb_display.setEnabled(False)
         self.mode = QComboBox()
         self.delay = QSpinBox()
-        self.delay.setRange(1, 15)
+        self.delay.setRange(0, 15)
         self.delay.setValue(3)
         self.delay.setSuffix(" 秒")
         self.hold = QSpinBox()
@@ -167,6 +177,8 @@ class App(QWidget):
         self.timer.timeout.connect(self.poll)
         self.timer.start(250)
         self.backend_changed()
+        if self.settings_error:
+            self.log(f"读取本地设置失败：{self.settings_error}")
 
     def log(self, message):
         self.logs.appendPlainText(f"{datetime.now():%H:%M:%S}  {message}")
@@ -175,6 +187,7 @@ class App(QWidget):
     def backend_changed(self, *_):
         self.disconnect_capture()
         android = self.backend.currentText() == "ADB"
+        self.timer.setInterval(50 if android else 250)
         self.windows.setVisible(not android)
         self.refresh_button.setVisible(not android)
         self.adb_fields.setVisible(android)
@@ -211,6 +224,7 @@ class App(QWidget):
         self.cancel()
         self.maa.close()
         self.after_test = None
+        self.adb_response = None
         self.clear_result()
         if self.capture is not None:
             try:
@@ -242,9 +256,18 @@ class App(QWidget):
         try:
             self.capture = ADBCapture(adb, serial, display)
             self.target = (serial, display.physical_id, display.logical_id)
-            self.settings.setValue("adb/address", serial)
-            self.settings.setValue(f"adb/display/{serial}", display.physical_id)
-            self.settings.sync()
+            self.settings["adb_address"] = serial
+            self.settings["adb_path"] = self.adb_path.text().strip()
+            remembered = self.settings.get("adb_displays")
+            if not isinstance(remembered, dict):
+                remembered = {}
+                self.settings["adb_displays"] = remembered
+            remembered[serial] = {"physical_id": display.physical_id, "name": display.name,
+                                  "logical_id": display.logical_id}
+            try:
+                save_settings(self.settings)
+            except (OSError, ValueError) as exc:
+                self.log(f"保存本地设置失败：{exc}")
             self.log(f"ADB 显示器：{display.name} | 逻辑 ID={display.logical_id} | 物理 ID={display.physical_id}")
         except Exception as exc:
             self.log(f"ADB 显示器连接失败：{exc}")
@@ -264,9 +287,12 @@ class App(QWidget):
                     for display in displays:
                         self.adb_display.addItem(display.label, display)
                         self.log(f"发现显示器：{display.name} | 逻辑 ID={display.logical_id} | 物理 ID={display.physical_id}")
-                    remembered = self.settings.value(f"adb/display/{serial}", "", type=str)
-                    index = next((i for i, item in enumerate(displays)
-                                  if item.physical_id == remembered), 0)
+                    preferences = self.settings.get("adb_displays")
+                    remembered = preferences.get(serial) if isinstance(preferences, dict) else None
+                    if remembered is None:
+                        remembered = {"physical_id": self.legacy_settings.value(
+                            f"adb/display/{serial}", "", type=str)}
+                    index = choose_display(displays, remembered)
                     self.adb_display.setCurrentIndex(index)
                     self.adb_display.setEnabled(True)
                 finally:
@@ -313,6 +339,12 @@ class App(QWidget):
                             self.coords.setText("窗口尺寸变化，请重新取点")
                         self.preview.set_pixels(snap.pixels)
                         self.snapshot = snap
+                        if android and self.adb_response is not None:
+                            test_id, sent = self.adb_response
+                            if snap.timestamp > sent:
+                                self.log(f"测试 {test_id}：ADB 命令完成至首张新预览 "
+                                         f"{(time.monotonic()-sent)*1000:.0f}ms")
+                                self.adb_response = None
                     age = time.monotonic()-snap.timestamp
                     focus = (f"{self.target[0]} | 显示器 {self.target[2]} | "
                              f"{self.capture.last_capture_ms:.0f}ms" if android else
@@ -334,6 +366,9 @@ class App(QWidget):
             test_id, deadline, sent = self.after_test
             if time.monotonic() >= deadline:
                 self.after_test = None
+                if self.adb_response is not None:
+                    self.log(f"测试 {test_id}：诊断等待期内未收到新的 ADB 预览")
+                    self.adb_response = None
                 self.save_test_frame(test_id, "after", newer_than=sent)
         if self.pending is not None:
             deadline, target, point, size, mode, hold = self.pending
@@ -349,12 +384,19 @@ class App(QWidget):
                 self.failure_button.setEnabled(True)
                 duration = "" if mode == "adb" else f" 按下={hold*1000:.0f}ms"
                 self.log(f"测试 {test_id}：{mode} 坐标={point}{duration}")
-                self.save_test_frame(test_id, "before")
+                before_snap = self.snapshot
+                if mode != "adb":
+                    self.save_test_frame(test_id, "before")
+                sent = None
                 try:
                     if mode == "adb":
                         if not isinstance(self.capture, ADBCapture) or self.target != target:
                             raise RuntimeError("ADB 设备已变化，请重新取点")
-                        self.log(self.capture.tap(point, size))
+                        dispatch = time.monotonic()
+                        detail = self.capture.tap(point, size)
+                        sent = time.monotonic()
+                        self.adb_response = (test_id, sent)
+                        self.log(f"测试 {test_id}：调度延迟={max(0, dispatch-deadline)*1000:.0f}ms | {detail}")
                         self.log(f"测试 {test_id}：ADB 输入已完成，等待标记实际结果")
                     else:
                         before = foreground(target[0])
@@ -368,7 +410,10 @@ class App(QWidget):
                     self.log(f"测试 {test_id}：输入失败：{exc}")
                     logging.exception("输入测试异常")
                 finally:
-                    sent = time.monotonic()
+                    if sent is None:
+                        sent = time.monotonic()
+                    if mode == "adb" and before_snap is not None:
+                        self.save_test_frame(test_id, "before", frame=before_snap)
                     self.after_test = (test_id, sent+1.0, sent)
 
     def pick(self, x, y):
@@ -396,6 +441,8 @@ class App(QWidget):
                         self.point, self.point_size, self.mode.currentData(),
                         self.hold.value()/1000)
         self.log(f"{self.mode.currentText()}：{self.delay.value()} 秒后执行一次，期间可切换前台")
+        if self.delay.value() == 0:
+            self.poll()
 
     def cancel(self):
         if self.pending is not None:
@@ -418,8 +465,8 @@ class App(QWidget):
         self.success_button.setEnabled(False)
         self.failure_button.setEnabled(False)
 
-    def save_test_frame(self, test_id, phase, newer_than=None):
-        snap = self.snapshot
+    def save_test_frame(self, test_id, phase, newer_than=None, frame=None):
+        snap = self.snapshot if frame is None else frame
         if snap is None or (newer_than is not None and snap.timestamp <= newer_than):
             self.log(f"测试 {test_id}：{phase} 无新截图")
             return
