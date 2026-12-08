@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 from . import __version__
 from .capture import WGCCapture, MSSCapture
 from .windows import game_windows, validate_window, foreground, click
+from .maa_input import MaaSession
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -80,6 +81,9 @@ class App(QWidget):
         self.point = None
         self.point_size = None
         self.pending = None
+        self.maa = MaaSession()
+        self.last_test = None
+        self.after_test = None
         self.last_status = None
         self.preview = Preview()
         self.preview.picked.connect(self.pick)
@@ -113,6 +117,12 @@ class App(QWidget):
         self.test_button = QPushButton("延时点击一次")
         self.cancel_button = QPushButton("取消")
         self.save_button = QPushButton("保存截图")
+        self.success_button = QPushButton("本次成功")
+        self.failure_button = QPushButton("本次失败")
+        self.success_button.setEnabled(False)
+        self.failure_button.setEnabled(False)
+        self.success_button.clicked.connect(lambda: self.mark_result("成功"))
+        self.failure_button.clicked.connect(lambda: self.mark_result("失败"))
         self.refresh_button.clicked.connect(self.refresh)
         self.connect_button.clicked.connect(self.connect_capture)
         self.test_button.clicked.connect(self.schedule)
@@ -120,6 +130,7 @@ class App(QWidget):
         self.save_button.clicked.connect(self.save)
         self.windows.currentIndexChanged.connect(self.disconnect_capture)
         self.backend.currentIndexChanged.connect(self.disconnect_capture)
+        self.mode.currentIndexChanged.connect(self.mode_changed)
         layout = QVBoxLayout(self)
         top = QHBoxLayout()
         for widget in (self.windows, self.refresh_button, self.backend, self.connect_button):
@@ -133,6 +144,10 @@ class App(QWidget):
                        self.test_button, self.cancel_button, self.save_button):
             options.addWidget(widget)
         layout.addLayout(options)
+        results = QHBoxLayout()
+        results.addWidget(self.success_button)
+        results.addWidget(self.failure_button)
+        layout.addLayout(results)
         layout.addWidget(self.logs)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
@@ -153,8 +168,15 @@ class App(QWidget):
         else:
             self.log(f"找到 {self.windows.count()} 个游戏窗口")
 
+    def mode_changed(self, *_):
+        self.cancel()
+        self.maa.close()
+
     def disconnect_capture(self, *_):
         self.cancel()
+        self.maa.close()
+        self.after_test = None
+        self.clear_result()
         if self.capture is not None:
             try:
                 self.capture.close()
@@ -214,6 +236,11 @@ class App(QWidget):
                 if self.last_status != message:
                     self.log(message)
                     self.last_status = message
+        if self.after_test is not None:
+            test_id, deadline, sent = self.after_test
+            if time.monotonic() >= deadline:
+                self.after_test = None
+                self.save_test_frame(test_id, "after", newer_than=sent)
         if self.pending is not None:
             deadline, target, point, size, mode, hold = self.pending
             remaining = deadline - time.monotonic()
@@ -222,18 +249,26 @@ class App(QWidget):
             else:
                 self.pending = None
                 self.test_button.setText("延时点击一次")
+                test_id = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+                self.last_test = test_id
+                self.success_button.setEnabled(True)
+                self.failure_button.setEnabled(True)
+                self.log(f"测试 {test_id}：{mode} 坐标={point} 按下={hold*1000:.0f}ms")
+                self.save_test_frame(test_id, "before")
                 try:
                     before = foreground(target[0])
                     if mode.startswith("maa_"):
-                        from .maa_input import click_maa
-                        detail = click_maa(*target, point, size, mode, hold)
+                        detail = self.maa.click(*target, point, size, mode, hold)
                     else:
                         detail = click(*target, point, size, mode, hold)
                     self.log(detail)
-                    self.log(f"{mode} 点击消息已发送，坐标 {point}，前台 {before} → {foreground(target[0])}；请检查游戏是否响应")
+                    self.log(f"测试 {test_id}：输入已完成，前台 {before} → {foreground(target[0])}，等待标记实际结果")
                 except Exception as exc:
-                    self.log(f"点击失败：{exc}")
+                    self.log(f"测试 {test_id}：输入失败：{exc}")
                     logging.exception("输入测试异常")
+                finally:
+                    sent = time.monotonic()
+                    self.after_test = (test_id, sent+1.0, sent)
 
     def pick(self, x, y):
         if self.snapshot is None:
@@ -247,10 +282,14 @@ class App(QWidget):
         self.log(f"取点 {x}, {y}")
 
     def schedule(self):
+        if self.after_test is not None:
+            self.log("等待本次点击后截图")
+            return
         if self.target is None or self.point is None:
             self.log("请连接窗口并在截图上取点")
             return
         self.cancel()
+        self.clear_result()
         self.pending = (time.monotonic()+self.delay.value(), self.target,
                         self.point, self.point_size, self.mode.currentData(),
                         self.hold.value()/1000)
@@ -261,6 +300,37 @@ class App(QWidget):
             self.pending = None
             self.test_button.setText("延时点击一次")
             self.log("已取消待执行点击")
+
+    def clear_result(self):
+        if self.last_test is not None:
+            self.log(f"测试 {self.last_test}：未标记实际结果")
+            self.last_test = None
+        self.success_button.setEnabled(False)
+        self.failure_button.setEnabled(False)
+
+    def mark_result(self, result):
+        if self.last_test is None:
+            return
+        self.log(f"测试 {self.last_test}：实际结果={result}")
+        self.last_test = None
+        self.success_button.setEnabled(False)
+        self.failure_button.setEnabled(False)
+
+    def save_test_frame(self, test_id, phase, newer_than=None):
+        snap = self.snapshot
+        if snap is None or (newer_than is not None and snap.timestamp <= newer_than):
+            self.log(f"测试 {test_id}：{phase} 无新截图")
+            return
+        folder = ROOT / "diagnostics" / "tests" / test_id
+        folder.mkdir(parents=True, exist_ok=True)
+        pixels = snap.pixels
+        h, w = pixels.shape[:2]
+        image = QImage(pixels.data, w, h, pixels.strides[0], QImage.Format.Format_BGR888)
+        path = folder / f"{phase}.png"
+        if image.save(str(path)):
+            self.log(f"测试 {test_id}：{phase} 已保存，帧龄={time.monotonic()-snap.timestamp:.2f}s")
+        else:
+            self.log(f"测试 {test_id}：{phase} 保存失败")
 
     def save(self):
         if self.snapshot is None:
