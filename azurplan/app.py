@@ -72,7 +72,7 @@ class Preview(QWidget):
 class App(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f"AzurPlanAssistant {__version__} | 交互测试")
+        self.setWindowTitle(f"AzurPlanAssistant {__version__} | 交互测试（管理员）")
         self.resize(980, 800)
         self.capture = None
         self.target = None
@@ -277,5 +277,6 @@ def main():
                         level=logging.INFO, format="%(asctime)s %(message)s")
     app = QApplication([])
     window = App()
+    window.log("当前进程以管理员权限运行")
     window.show()
     return app.exec()

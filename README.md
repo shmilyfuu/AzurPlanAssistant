@@ -4,13 +4,16 @@
 
 ## 运行
 
-在项目目录中执行：
+在 CMD 中执行：
 
-```powershell
+```cmd
 conda activate apbettermap-env
+cd /d "M:\AzurPromilia\tools\AzurPlanAssistant"
 python -m pip install -r requirements.txt
 python main.py
 ```
+
+程序启动时要求管理员权限。普通权限启动会弹出 Windows UAC 授权提示；同意后使用当前 Python 解释器启动。
 
 ## 交互测试
 
@@ -24,7 +27,7 @@ python main.py
 
 ## 源码更新
 
-```powershell
+```cmd
 python update.py
 python update.py --apply
 ```
