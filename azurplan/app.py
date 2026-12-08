@@ -90,6 +90,10 @@ class App(QWidget):
         self.mode.addItem("PostMessage（纯窗口消息）", "post")
         self.mode.addItem("混合点击（真实鼠标 + 消息）", "hybrid")
         self.mode.addItem("前台点击（真实鼠标事件）", "foreground")
+        self.mode.addItem("Maa AnchoredTouch（合成触控）", "maa_touch")
+        self.mode.addItem("Maa PostMessageWithWindowPos", "maa_post_window")
+        self.mode.addItem("Maa SendMessageWithWindowPos", "maa_send_window")
+        self.mode.addItem("Maa SendMessage", "maa_send")
         self.delay = QSpinBox()
         self.delay.setRange(1, 15)
         self.delay.setValue(3)
@@ -220,11 +224,16 @@ class App(QWidget):
                 self.test_button.setText("延时点击一次")
                 try:
                     before = foreground(target[0])
-                    detail = click(*target, point, size, mode, hold)
+                    if mode.startswith("maa_"):
+                        from .maa_input import click_maa
+                        detail = click_maa(*target, point, size, mode, hold)
+                    else:
+                        detail = click(*target, point, size, mode, hold)
                     self.log(detail)
                     self.log(f"{mode} 点击消息已发送，坐标 {point}，前台 {before} → {foreground(target[0])}；请检查游戏是否响应")
                 except Exception as exc:
                     self.log(f"点击失败：{exc}")
+                    logging.exception("输入测试异常")
 
     def pick(self, x, y):
         if self.snapshot is None:
