@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt, QTimer, Signal, QPoint, QSettings
 from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor
 from PySide6.QtWidgets import (
     QApplication, QWidget, QLabel, QPushButton, QComboBox, QVBoxLayout,
-    QHBoxLayout, QPlainTextEdit, QMessageBox, QSpinBox, QLineEdit,
+    QHBoxLayout, QPlainTextEdit, QMessageBox, QSpinBox, QLineEdit, QCheckBox, QInputDialog,
 )
 
 from . import __version__
@@ -16,6 +16,7 @@ from .windows import game_windows, validate_window, foreground, click
 from .maa_input import MaaSession
 from .adb_input import ADBCapture, find_adb, connect_device, list_displays
 from .local_settings import load_settings, save_settings, choose_display
+from .adb_discovery import discover_devices, query_game_displays
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -104,6 +105,9 @@ class App(QWidget):
         address = self.settings.get("adb_address") or self.legacy_settings.value(
             "adb/address", "127.0.0.1:16384", type=str)
         self.adb_address = QLineEdit(str(address))
+        self.adb_auto = QCheckBox("自动查找")
+        self.adb_auto.setChecked(bool(self.settings.get("adb_auto", True)))
+        self.adb_address.setEnabled(not self.adb_auto.isChecked())
         self.adb_path = QLineEdit(str(self.settings.get("adb_path", "")))
         self.adb_path.setPlaceholderText("adb.exe 完整路径（留空使用内置 ADB）")
         self.adb_display = QComboBox()
@@ -143,6 +147,7 @@ class App(QWidget):
         self.windows.currentIndexChanged.connect(self.disconnect_capture)
         self.backend.currentIndexChanged.connect(self.backend_changed)
         self.adb_address.textEdited.connect(self.disconnect_capture)
+        self.adb_auto.toggled.connect(self.adb_auto_changed)
         self.adb_path.textEdited.connect(self.disconnect_capture)
         self.adb_display.currentIndexChanged.connect(self.select_adb_display)
         self.mode.currentIndexChanged.connect(self.mode_changed)
@@ -152,6 +157,7 @@ class App(QWidget):
             top.addWidget(widget, 1 if widget is self.windows else 0)
         layout.addLayout(top)
         adb_row = QHBoxLayout()
+        adb_row.addWidget(self.adb_auto)
         adb_row.addWidget(self.adb_address)
         adb_row.addWidget(self.adb_path, 2)
         adb_row.addWidget(self.adb_display, 2)
@@ -247,6 +253,45 @@ class App(QWidget):
             self.adb_display.setEnabled(False)
             self.adb_display.blockSignals(False)
 
+    def adb_auto_changed(self, enabled):
+        self.disconnect_capture()
+        self.adb_address.setEnabled(not enabled)
+        self.settings["adb_auto"] = enabled
+        try:
+            save_settings(self.settings)
+        except (OSError, ValueError) as exc:
+            self.log(f"保存本地设置失败：{exc}")
+
+    def resolve_adb_device(self, adb):
+        if not self.adb_auto.isChecked():
+            serial = connect_device(adb, self.adb_address.text())
+            try:
+                game = query_game_displays(adb, serial)
+            except RuntimeError as exc:
+                self.log(f"游戏显示器查询失败：{exc}")
+                game = set()
+            return serial, game
+        self.log("自动查找本机 ADB 设备")
+        devices = discover_devices(adb, self.adb_address.text().strip())
+        if not devices:
+            raise RuntimeError("未发现可连接的本机 ADB 设备，请确认 MuMu 已启动并开启 ADB")
+        running_game = [item for item in devices if item[2]]
+        candidates = running_game or devices
+        if len(candidates) == 1:
+            serial, name, game = candidates[0]
+        else:
+            labels = [f"{name} | {serial}" for serial, name, _ in candidates]
+            default = next((i for i, item in enumerate(candidates)
+                            if item[0] == self.adb_address.text()), 0)
+            label, ok = QInputDialog.getItem(self, "选择 ADB 设备", "发现多个可用设备",
+                                            labels, default, False)
+            if not ok:
+                return None
+            serial, name, game = candidates[labels.index(label)]
+        self.adb_address.setText(serial)
+        self.log(f"自动选择 ADB：{name} | {serial}")
+        return serial, game
+
     def select_adb_display(self, *_):
         display = self.adb_display.currentData()
         if self.adb_session is None or display is None:
@@ -257,6 +302,7 @@ class App(QWidget):
             self.capture = ADBCapture(adb, serial, display)
             self.target = (serial, display.physical_id, display.logical_id)
             self.settings["adb_address"] = serial
+            self.settings["adb_auto"] = self.adb_auto.isChecked()
             self.settings["adb_path"] = self.adb_path.text().strip()
             remembered = self.settings.get("adb_displays")
             if not isinstance(remembered, dict):
@@ -278,7 +324,10 @@ class App(QWidget):
         if self.backend.currentText() == "ADB":
             try:
                 adb = find_adb(self.adb_path.text())
-                serial = connect_device(adb, self.adb_address.text())
+                resolved = self.resolve_adb_device(adb)
+                if resolved is None:
+                    return
+                serial, game = resolved
                 displays = list_displays(adb, serial)
                 self.adb_session = (adb, serial)
                 self.log(f"连接 ADB：{serial} | {adb}")
@@ -287,12 +336,18 @@ class App(QWidget):
                     for display in displays:
                         self.adb_display.addItem(display.label, display)
                         self.log(f"发现显示器：{display.name} | 逻辑 ID={display.logical_id} | 物理 ID={display.physical_id}")
-                    preferences = self.settings.get("adb_displays")
-                    remembered = preferences.get(serial) if isinstance(preferences, dict) else None
-                    if remembered is None:
-                        remembered = {"physical_id": self.legacy_settings.value(
-                            f"adb/display/{serial}", "", type=str)}
-                    index = choose_display(displays, remembered)
+                    game_indices = [i for i, item in enumerate(displays)
+                                    if item.logical_id in game]
+                    if len(game_indices) == 1:
+                        index = game_indices[0]
+                        self.log(f"已识别蓝色星原所在显示器：{displays[index].label}")
+                    elif len(displays) == 1:
+                        index = 0
+                    else:
+                        preferences = self.settings.get("adb_displays")
+                        remembered = preferences.get(serial) if isinstance(preferences, dict) else None
+                        index = choose_display(displays, remembered)
+                        self.log("无法唯一识别游戏显示器，已恢复首选显示器，请确认预览画面")
                     self.adb_display.setCurrentIndex(index)
                     self.adb_display.setEnabled(True)
                 finally:
