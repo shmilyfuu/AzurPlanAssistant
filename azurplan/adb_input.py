@@ -7,6 +7,8 @@ import tempfile
 import re
 import shutil
 import subprocess
+import struct
+import logging
 from threading import Event, Lock, Thread
 import time
 
@@ -172,12 +174,30 @@ def list_displays(adb, serial):
     return result
 
 
+def decode_raw_screencap(data):
+    """Decode Android raw screencap, with either a 12- or 16-byte header."""
+    if len(data) < 12:
+        raise ValueError("RAW 截图头不完整")
+    w, h, pixel_format = struct.unpack_from("<III", data)
+    if not (1 <= w <= 16384 and 1 <= h <= 16384):
+        raise ValueError(f"RAW 截图尺寸无效：{w}x{h}")
+    channels = {1: 4, 2: 4, 3: 3}.get(pixel_format)
+    if channels is None:
+        raise ValueError(f"RAW 像素格式暂不支持：{pixel_format}")
+    offset = len(data) - w*h*channels
+    if offset not in (12, 16):
+        raise ValueError(f"RAW 截图长度不符：{len(data)} 字节，{w}x{h}，格式={pixel_format}")
+    rgb = np.frombuffer(data, dtype=np.uint8, offset=offset).reshape(h, w, channels)
+    return rgb[:, :, 2::-1].copy()
+
+
 class ADBCapture:
     def __init__(self, adb, serial, display):
         self.adb = adb
         self.serial = serial
         self.display = display
         self.last_capture_ms = 0.0
+        self.capture_format = "RAW"
         self.lock = Lock()
         self.stop = Event()
         self.latest = None
@@ -211,6 +231,18 @@ class ADBCapture:
                 return
 
     def _frame(self):
+        if self.capture_format == "RAW":
+            raw, stderr = run_adb(
+                self.adb, "-s", self.serial, "exec-out", "screencap",
+                "-d", self.display.physical_id, include_stderr=True)
+            try:
+                pixels = decode_raw_screencap(raw)
+            except ValueError as exc:
+                logging.warning("ADB RAW 解码失败：%s | 文件头=%r stderr=%r，切换 PNG",
+                                exc, raw[:32], stderr[:256])
+                self.capture_format = "PNG"
+            else:
+                return Snapshot(pixels, time.monotonic())
         png, stderr = run_adb(
             self.adb, "-s", self.serial, "exec-out", "screencap",
             "-d", self.display.physical_id, "-p", include_stderr=True)
@@ -244,7 +276,8 @@ class ADBCapture:
                 with self.lock:
                     self.latest = None
                     self.error = str(exc)
-            self.stop.wait(max(0.05, 0.4-(time.monotonic()-start)))
+            period = 0.1 if self.capture_format == "RAW" else 0.4
+            self.stop.wait(max(0.005, period-(time.monotonic()-start)))
 
     def snapshot(self):
         with self.lock:

@@ -98,22 +98,32 @@ def discover_addresses(adb):
 
 
 def game_display_ids(activity_dump):
-    """Return displays whose resumed activity belongs to the game."""
+    """Read resumed activities within display blocks, excluding global summaries."""
     display = None
-    result = set()
+    display_indent = 0
+    top = {}
+    resumed = {}
     for line in activity_dump.splitlines():
-        header = re.match(r"\s*Display\s+#(\d+)\b", line)
+        header = re.match(r"^(\s*)Display\s+#(\d+)\b", line)
         if header:
-            display = int(header.group(1))
+            display = int(header.group(2))
+            display_indent = len(header.group(1).expandtabs(4))
             continue
-        if display is None:
+        if not line.strip():
             continue
-        if not re.search(r"\b(?:topResumedActivity|mResumedActivity|ResumedActivity)\s*[:=]", line):
+        indent = len(line.expandtabs(4)) - len(line.expandtabs(4).lstrip())
+        if display is None or indent <= display_indent:
+            display = None
             continue
-        package = re.search(r"\b([A-Za-z][A-Za-z0-9_.]*)/[A-Za-z0-9_.$]+", line)
-        if package and package.group(1).lower() in GAME_PACKAGES:
-            result.add(display)
-    return result
+        match = re.match(r"\s*(topResumedActivity|mResumedActivity)\s*[:=]\s*(.*)", line)
+        if not match:
+            continue
+        package = re.search(r"\b([A-Za-z][A-Za-z0-9_.]*)/[A-Za-z0-9_.$]+", match.group(2))
+        if package:
+            records = top if match.group(1) == "topResumedActivity" else resumed
+            records.setdefault(display, set()).add(package.group(1).lower())
+    return {ident for ident in top.keys() | resumed.keys()
+            if (top.get(ident) or resumed.get(ident, set())) & GAME_PACKAGES}
 
 
 def query_game_displays(adb, serial):

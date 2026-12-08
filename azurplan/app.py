@@ -89,6 +89,7 @@ class App(QWidget):
         self.after_test = None
         self.last_status = None
         self.adb_response = None
+        self.last_capture_format = None
         self.preview = Preview()
         self.preview.picked.connect(self.pick)
         self.windows = QComboBox()
@@ -231,6 +232,7 @@ class App(QWidget):
         self.maa.close()
         self.after_test = None
         self.adb_response = None
+        self.last_capture_format = None
         self.clear_result()
         if self.capture is not None:
             try:
@@ -385,8 +387,10 @@ class App(QWidget):
                 else:
                     h, w = snap.pixels.shape[:2]
                     if snap is not self.snapshot:
-                        if android and self.snapshot is None:
-                            self.log(f"ADB 截图：{w} × {h} | 耗时={self.capture.last_capture_ms:.0f}ms")
+                        if android and (self.snapshot is None or
+                                        self.last_capture_format != self.capture.capture_format):
+                            self.last_capture_format = self.capture.capture_format
+                            self.log(f"ADB 截图：{self.last_capture_format} | {w} × {h} | 耗时={self.capture.last_capture_ms:.0f}ms")
                         if self.point_size is not None and self.point_size != (w, h):
                             self.cancel()
                             self.point = self.point_size = None
@@ -402,7 +406,7 @@ class App(QWidget):
                                 self.adb_response = None
                     age = time.monotonic()-snap.timestamp
                     focus = (f"{self.target[0]} | 显示器 {self.target[2]} | "
-                             f"{self.capture.last_capture_ms:.0f}ms" if android else
+                             f"{self.capture.capture_format} | {self.capture.last_capture_ms:.0f}ms" if android else
                              ("前台" if foreground(hwnd) else "后台"))
                     self.status.setText(f"{self.backend.currentText()} | {w} × {h} | {focus} | 帧龄 {age:.1f}s")
                 self.last_status = None
