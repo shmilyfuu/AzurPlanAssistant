@@ -2,6 +2,7 @@ import logging
 from pathlib import Path
 import time
 from datetime import datetime
+from threading import Thread
 
 from PySide6.QtCore import Qt, QTimer, Signal, QPoint, QSettings
 from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor
@@ -18,6 +19,7 @@ from .adb_input import ADBCapture, find_adb, connect_device, list_displays
 from .local_settings import load_settings, save_settings, choose_display
 from .adb_discovery import discover_devices, query_game_displays
 from .nemu_ipc import NemuCapture
+from .input_diagnostics import collect_input_state
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -75,6 +77,8 @@ class Preview(QWidget):
 
 
 class App(QWidget):
+    diagnostic_done = Signal(str, str)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"AzurPlanAssistant {__version__} | 交互测试（管理员）")
@@ -87,6 +91,9 @@ class App(QWidget):
         self.pending = None
         self.maa = MaaSession()
         self.last_test = None
+        self.last_test_metadata = None
+        self.diagnostic_busy = False
+        self.diagnostic_done.connect(self.finish_input_diagnostics)
         self.after_test = None
         self.last_status = None
         self.adb_response = None
@@ -203,8 +210,11 @@ class App(QWidget):
         self.hold_label.setVisible(not android)
         self.mode.clear()
         if android:
-            self.mode.addItem("IPC finger touch" if self.backend.currentText() == "MuMu IPC"
-                              else "ADB tap", "adb")
+            if self.backend.currentText() == "MuMu IPC":
+                self.mode.addItem("IPC finger touch", "ipc")
+                self.mode.addItem("ADB tap（对照）", "adb")
+            else:
+                self.mode.addItem("ADB tap", "adb")
         else:
             self.mode.addItem("PostMessage（纯窗口消息）", "post")
             self.mode.addItem("混合点击（真实鼠标 + 消息）", "hybrid")
@@ -404,9 +414,9 @@ class App(QWidget):
                         self.preview.set_pixels(snap.pixels)
                         self.snapshot = snap
                         if android and self.adb_response is not None:
-                            test_id, sent = self.adb_response
+                            test_id, sent, input_label = self.adb_response
                             if snap.timestamp > sent:
-                                self.log(f"测试 {test_id}：{self.backend.currentText()} 命令完成至首张新预览 "
+                                self.log(f"测试 {test_id}：{input_label} 命令完成至首张新预览 "
                                          f"{(time.monotonic()-sent)*1000:.0f}ms")
                                 self.adb_response = None
                     age = time.monotonic()-snap.timestamp
@@ -446,22 +456,43 @@ class App(QWidget):
                 self.last_test = test_id
                 self.success_button.setEnabled(True)
                 self.failure_button.setEnabled(True)
-                duration = "" if mode == "adb" else f" 按下={hold*1000:.0f}ms"
+                android_input = mode in ("adb", "ipc")
+                input_label = "MuMu IPC" if mode == "ipc" else "ADB"
+                duration = "" if android_input else f" 按下={hold*1000:.0f}ms"
                 self.log(f"测试 {test_id}：{mode} 坐标={point}{duration}")
+                self.last_test_metadata = None
+                if android_input and isinstance(self.capture, ADBCapture):
+                    self.last_test_metadata = {
+                        "test_id": test_id, "backend": self.backend.currentText(),
+                        "input_mode": mode, "serial": self.capture.serial,
+                        "display": {"name": self.capture.display.name,
+                                    "logical_id": self.capture.display.logical_id,
+                                    "physical_id": self.capture.display.physical_id},
+                        "point": list(point), "size": list(size),
+                        "ipc": getattr(self.capture, "description", None),
+                        "sent_at": datetime.now().isoformat(timespec="milliseconds"),
+                    }
                 before_snap = self.snapshot
-                if mode != "adb":
+                if not android_input:
                     self.save_test_frame(test_id, "before")
                 sent = None
                 try:
-                    if mode == "adb":
+                    if android_input:
                         if not isinstance(self.capture, ADBCapture) or self.target != target:
-                            raise RuntimeError("ADB 设备已变化，请重新取点")
+                            raise RuntimeError("安卓设备已变化，请重新取点")
                         dispatch = time.monotonic()
-                        detail = self.capture.tap(point, size)
+                        if mode == "ipc":
+                            if not isinstance(self.capture, NemuCapture):
+                                raise RuntimeError("IPC 连接已变化，请重新连接")
+                            detail = self.capture.tap(point, size)
+                        else:
+                            detail = ADBCapture.tap(self.capture, point, size)
                         sent = time.monotonic()
-                        self.adb_response = (test_id, sent)
+                        self.adb_response = (test_id, sent, input_label)
+                        if self.last_test_metadata is not None:
+                            self.last_test_metadata.update(command_ok=True, command_detail=detail)
                         self.log(f"测试 {test_id}：调度延迟={max(0, dispatch-deadline)*1000:.0f}ms | {detail}")
-                        self.log(f"测试 {test_id}：{self.backend.currentText()} 输入已完成，等待标记实际结果")
+                        self.log(f"测试 {test_id}：{input_label} 输入已完成，等待标记实际结果")
                     else:
                         before = foreground(target[0])
                         if mode.startswith("maa_"):
@@ -471,12 +502,14 @@ class App(QWidget):
                         self.log(detail)
                         self.log(f"测试 {test_id}：输入已完成，前台 {before} → {foreground(target[0])}，等待标记实际结果")
                 except Exception as exc:
+                    if self.last_test_metadata is not None:
+                        self.last_test_metadata.update(command_ok=False, command_error=str(exc))
                     self.log(f"测试 {test_id}：输入失败：{exc}")
                     logging.exception("输入测试异常")
                 finally:
                     if sent is None:
                         sent = time.monotonic()
-                    if mode == "adb" and before_snap is not None:
+                    if android_input and before_snap is not None:
                         self.save_test_frame(test_id, "before", frame=before_snap)
                     self.after_test = (test_id, sent+1.0, sent)
 
@@ -493,6 +526,9 @@ class App(QWidget):
         self.log(f"取点 {x}, {y}")
 
     def schedule(self):
+        if self.diagnostic_busy:
+            self.log("正在保存输入诊断，请完成后再测试")
+            return
         if self.after_test is not None:
             self.log("等待本次点击后截图")
             return
@@ -518,16 +554,45 @@ class App(QWidget):
         if self.last_test is not None:
             self.log(f"测试 {self.last_test}：未标记实际结果")
             self.last_test = None
+        self.last_test_metadata = None
         self.success_button.setEnabled(False)
         self.failure_button.setEnabled(False)
 
     def mark_result(self, result):
         if self.last_test is None:
             return
-        self.log(f"测试 {self.last_test}：实际结果={result}")
+        test_id = self.last_test
+        metadata = self.last_test_metadata
+        self.log(f"测试 {test_id}：实际结果={result}")
         self.last_test = None
+        self.last_test_metadata = None
         self.success_button.setEnabled(False)
         self.failure_button.setEnabled(False)
+        if metadata is not None and isinstance(self.capture, ADBCapture):
+            metadata = dict(metadata, result=result,
+                            marked_at=datetime.now().isoformat(timespec="milliseconds"))
+            folder = ROOT / "diagnostics" / "tests" / test_id / "input-state"
+            adb, serial = self.capture.adb, self.capture.serial
+            self.diagnostic_busy = True
+            self.test_button.setEnabled(False)
+            self.log(f"测试 {test_id}：正在保存输入现场，完成前请保持游戏状态")
+            Thread(target=self.collect_input_diagnostics,
+                   args=(test_id, folder, adb, serial, metadata),
+                   name="Android input diagnostics", daemon=True).start()
+
+    def collect_input_diagnostics(self, test_id, folder, adb, serial, metadata):
+        try:
+            ok, total = collect_input_state(folder, adb, serial, metadata)
+            message = f"输入诊断已保存（{ok}/{total}）：{folder}"
+        except Exception as exc:
+            logging.exception("Android 输入诊断异常")
+            message = f"输入诊断保存失败：{exc}"
+        self.diagnostic_done.emit(test_id, message)
+
+    def finish_input_diagnostics(self, test_id, message):
+        self.diagnostic_busy = False
+        self.test_button.setEnabled(True)
+        self.log(f"测试 {test_id}：{message}")
 
     def save_test_frame(self, test_id, phase, newer_than=None, frame=None):
         snap = self.snapshot if frame is None else frame

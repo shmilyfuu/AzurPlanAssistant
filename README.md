@@ -21,7 +21,7 @@ python main.py
 
 ## MuMu IPC 交互测试
 
-选择 MuMu IPC 后端并连接。程序通过 ADB 定位蓝色星原所在设备和显示器，再使用本机 MuMu 安装目录的 external_renderer_ipc.dll 获取原生截图和执行 finger touch。要求 IPC 查询到的游戏显示器与 ADB 逻辑显示器一致。原生截图和触控运行于独立子进程；调用超时后终止 IPC 连接，重新连接即可再次测试。状态栏显示 IPC 截图耗时，日志记录实例、DLL 路径、显示器、截图尺寸及触控结果。支持单次点击，按下时间为 50ms。使用 ADB 后端可对照测试。
+选择 MuMu IPC 后端并连接。程序通过 ADB 定位蓝色星原所在设备和显示器，再使用本机 MuMu 安装目录的 external_renderer_ipc.dll 获取原生截图和执行 finger touch。要求 IPC 查询到的游戏显示器与 ADB 逻辑显示器一致。原生截图和触控运行于独立子进程；调用超时后终止 IPC 连接，重新连接即可再次测试。状态栏显示 IPC 截图耗时，日志记录实例、DLL 路径、显示器、截图尺寸及触控结果。支持单次点击，按下时间为 50ms。在 MuMu IPC 后端的点击方式中可选择 IPC finger touch 或 ADB tap（对照），切换方式保留当前连接及取点。每次只发送一次点击。安卓测试点击「本次成功」或「本次失败」后，程序采集当前 input、window、activity 状态及本次测试信息，保存到 diagnostics/tests/<测试编号>/input-state/。采集完成前保持游戏状态，等待日志提示后继续测试。
 
 ## Windows 交互测试
 
