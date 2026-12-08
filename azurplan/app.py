@@ -7,13 +7,14 @@ from PySide6.QtCore import Qt, QTimer, Signal, QPoint
 from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor
 from PySide6.QtWidgets import (
     QApplication, QWidget, QLabel, QPushButton, QComboBox, QVBoxLayout,
-    QHBoxLayout, QPlainTextEdit, QMessageBox, QSpinBox,
+    QHBoxLayout, QPlainTextEdit, QMessageBox, QSpinBox, QLineEdit,
 )
 
 from . import __version__
 from .capture import WGCCapture, MSSCapture
 from .windows import game_windows, validate_window, foreground, click
 from .maa_input import MaaSession
+from .adb_input import ADBCapture, find_adb, connect_device
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -89,15 +90,11 @@ class App(QWidget):
         self.preview.picked.connect(self.pick)
         self.windows = QComboBox()
         self.backend = QComboBox()
-        self.backend.addItems(["WGC", "MSS"])
+        self.backend.addItems(["ADB", "WGC", "MSS"])
+        self.adb_address = QLineEdit("127.0.0.1:16384")
+        self.adb_path = QLineEdit()
+        self.adb_path.setPlaceholderText("adb.exe 完整路径（留空自动查找）")
         self.mode = QComboBox()
-        self.mode.addItem("PostMessage（纯窗口消息）", "post")
-        self.mode.addItem("混合点击（真实鼠标 + 消息）", "hybrid")
-        self.mode.addItem("前台点击（真实鼠标事件）", "foreground")
-        self.mode.addItem("Maa AnchoredTouch（合成触控）", "maa_touch")
-        self.mode.addItem("Maa PostMessageWithWindowPos", "maa_post_window")
-        self.mode.addItem("Maa SendMessageWithWindowPos", "maa_send_window")
-        self.mode.addItem("Maa SendMessage", "maa_send")
         self.delay = QSpinBox()
         self.delay.setRange(1, 15)
         self.delay.setValue(3)
@@ -129,18 +126,28 @@ class App(QWidget):
         self.cancel_button.clicked.connect(self.cancel)
         self.save_button.clicked.connect(self.save)
         self.windows.currentIndexChanged.connect(self.disconnect_capture)
-        self.backend.currentIndexChanged.connect(self.disconnect_capture)
+        self.backend.currentIndexChanged.connect(self.backend_changed)
+        self.adb_address.textEdited.connect(self.disconnect_capture)
+        self.adb_path.textEdited.connect(self.disconnect_capture)
         self.mode.currentIndexChanged.connect(self.mode_changed)
         layout = QVBoxLayout(self)
         top = QHBoxLayout()
         for widget in (self.windows, self.refresh_button, self.backend, self.connect_button):
             top.addWidget(widget, 1 if widget is self.windows else 0)
         layout.addLayout(top)
+        adb_row = QHBoxLayout()
+        adb_row.addWidget(self.adb_address)
+        adb_row.addWidget(self.adb_path, 2)
+        self.adb_fields = QWidget()
+        adb_row.setContentsMargins(0, 0, 0, 0)
+        self.adb_fields.setLayout(adb_row)
+        layout.addWidget(self.adb_fields)
         layout.addWidget(self.status)
         layout.addWidget(self.preview, 1)
         layout.addWidget(self.coords)
         options = QHBoxLayout()
-        for widget in (self.mode, QLabel("延时"), self.delay, QLabel("按下"), self.hold,
+        self.hold_label = QLabel("按下")
+        for widget in (self.mode, QLabel("延时"), self.delay, self.hold_label, self.hold,
                        self.test_button, self.cancel_button, self.save_button):
             options.addWidget(widget)
         layout.addLayout(options)
@@ -152,11 +159,32 @@ class App(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
         self.timer.start(250)
-        self.refresh()
+        self.backend_changed()
 
     def log(self, message):
         self.logs.appendPlainText(f"{datetime.now():%H:%M:%S}  {message}")
         logging.info(message)
+
+    def backend_changed(self, *_):
+        self.disconnect_capture()
+        android = self.backend.currentText() == "ADB"
+        self.windows.setVisible(not android)
+        self.refresh_button.setVisible(not android)
+        self.adb_fields.setVisible(android)
+        self.hold.setVisible(not android)
+        self.hold_label.setVisible(not android)
+        self.mode.clear()
+        if android:
+            self.mode.addItem("ADB tap", "adb")
+        else:
+            self.mode.addItem("PostMessage（纯窗口消息）", "post")
+            self.mode.addItem("混合点击（真实鼠标 + 消息）", "hybrid")
+            self.mode.addItem("前台点击（真实鼠标事件）", "foreground")
+            self.mode.addItem("Maa AnchoredTouch（合成触控）", "maa_touch")
+            self.mode.addItem("Maa PostMessageWithWindowPos", "maa_post_window")
+            self.mode.addItem("Maa SendMessageWithWindowPos", "maa_send_window")
+            self.mode.addItem("Maa SendMessage", "maa_send")
+            self.refresh()
 
     def refresh(self):
         self.disconnect_capture()
@@ -193,6 +221,17 @@ class App(QWidget):
 
     def connect_capture(self):
         self.disconnect_capture()
+        if self.backend.currentText() == "ADB":
+            try:
+                adb = find_adb(self.adb_path.text())
+                serial = connect_device(adb, self.adb_address.text())
+                self.capture = ADBCapture(adb, serial)
+                self.target = (serial,)
+                self.log(f"连接 ADB：{serial} | {adb}")
+            except Exception as exc:
+                self.log(f"ADB 连接失败：{exc}")
+                logging.exception("ADB 连接异常")
+            return
         data = self.windows.currentData()
         if data is None:
             return
@@ -211,8 +250,10 @@ class App(QWidget):
     def poll(self):
         if self.capture is not None:
             try:
-                hwnd, pid = self.target
-                validate_window(hwnd, pid)
+                android = isinstance(self.capture, ADBCapture)
+                if not android:
+                    hwnd, pid = self.target
+                    validate_window(hwnd, pid)
                 snap = self.capture.snapshot()
                 if snap is None:
                     self.status.setText("等待第一帧")
@@ -227,7 +268,7 @@ class App(QWidget):
                         self.preview.set_pixels(snap.pixels)
                         self.snapshot = snap
                     age = time.monotonic()-snap.timestamp
-                    focus = "前台" if foreground(hwnd) else "后台"
+                    focus = self.target[0] if android else ("前台" if foreground(hwnd) else "后台")
                     self.status.setText(f"{self.backend.currentText()} | {w} × {h} | {focus} | 帧龄 {age:.1f}s")
                 self.last_status = None
             except Exception as exc:
@@ -253,16 +294,23 @@ class App(QWidget):
                 self.last_test = test_id
                 self.success_button.setEnabled(True)
                 self.failure_button.setEnabled(True)
-                self.log(f"测试 {test_id}：{mode} 坐标={point} 按下={hold*1000:.0f}ms")
+                duration = "" if mode == "adb" else f" 按下={hold*1000:.0f}ms"
+                self.log(f"测试 {test_id}：{mode} 坐标={point}{duration}")
                 self.save_test_frame(test_id, "before")
                 try:
-                    before = foreground(target[0])
-                    if mode.startswith("maa_"):
-                        detail = self.maa.click(*target, point, size, mode, hold)
+                    if mode == "adb":
+                        if not isinstance(self.capture, ADBCapture) or self.target != target:
+                            raise RuntimeError("ADB 设备已变化，请重新取点")
+                        self.log(self.capture.tap(point, size))
+                        self.log(f"测试 {test_id}：ADB 输入已完成，等待标记实际结果")
                     else:
-                        detail = click(*target, point, size, mode, hold)
-                    self.log(detail)
-                    self.log(f"测试 {test_id}：输入已完成，前台 {before} → {foreground(target[0])}，等待标记实际结果")
+                        before = foreground(target[0])
+                        if mode.startswith("maa_"):
+                            detail = self.maa.click(*target, point, size, mode, hold)
+                        else:
+                            detail = click(*target, point, size, mode, hold)
+                        self.log(detail)
+                        self.log(f"测试 {test_id}：输入已完成，前台 {before} → {foreground(target[0])}，等待标记实际结果")
                 except Exception as exc:
                     self.log(f"测试 {test_id}：输入失败：{exc}")
                     logging.exception("输入测试异常")
@@ -278,7 +326,8 @@ class App(QWidget):
         self.point, self.point_size = (x, y), (w, h)
         self.preview.point = self.point
         self.preview.update()
-        self.coords.setText(f"客户区坐标：{x}, {y} | {w} × {h}")
+        space = "安卓画面" if isinstance(self.capture, ADBCapture) else "客户区"
+        self.coords.setText(f"{space}坐标：{x}, {y} | {w} × {h}")
         self.log(f"取点 {x}, {y}")
 
     def schedule(self):
