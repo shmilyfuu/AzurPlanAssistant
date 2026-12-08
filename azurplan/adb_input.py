@@ -6,7 +6,6 @@ import hashlib
 import tempfile
 import re
 import shutil
-import subprocess
 import struct
 import logging
 from threading import Event, Lock, Thread
@@ -100,15 +99,7 @@ def find_adb(explicit=""):
 
 
 def run_adb(adb, *args, timeout=8, include_stderr=False):
-    try:
-        result = subprocess.run([adb, *args], capture_output=True,
-                                timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW)
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"ADB 命令超时：{args[0]}") from exc
-    if result.returncode:
-        message = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"ADB 执行失败：{message}")
-    return (result.stdout, result.stderr) if include_stderr else result.stdout
+    return adb.run(*args, timeout=timeout, include_stderr=include_stderr)
 
 
 def connect_device(adb, address):

@@ -16,6 +16,7 @@ from .capture import WGCCapture, MSSCapture
 from .windows import game_windows, validate_window, foreground, click
 from .maa_input import MaaSession
 from .adb_input import ADBCapture, find_adb, connect_device, list_displays
+from .adb_server import AdbServer
 from .local_settings import load_settings, save_settings, choose_display
 from .adb_discovery import discover_devices, query_game_displays
 from .nemu_ipc import NemuCapture
@@ -121,6 +122,7 @@ class App(QWidget):
             self.settings = {}
             self.settings_error = str(exc)
         self.adb_session = None
+        self.adb_server = None
         address = self.settings.get("adb_address") or self.legacy_settings.value(
             "adb/address", "127.0.0.1:16384", type=str)
         self.adb_address = QLineEdit(str(address))
@@ -274,10 +276,21 @@ class App(QWidget):
         self.last_status = None
         if not keep_adb:
             self.adb_session = None
+            self.close_adb_server()
             self.adb_display.blockSignals(True)
             self.adb_display.clear()
             self.adb_display.setEnabled(False)
             self.adb_display.blockSignals(False)
+
+    def close_adb_server(self):
+        if self.adb_server is not None:
+            server, self.adb_server = self.adb_server, None
+            try:
+                server.close()
+                self.log(f"独立 ADB 服务已关闭：{server.socket_spec}")
+            except Exception as exc:
+                self.log(f"关闭独立 ADB 服务失败：{exc}")
+                logging.exception("ADB 服务清理异常")
 
     def adb_auto_changed(self, enabled):
         self.disconnect_capture()
@@ -352,9 +365,12 @@ class App(QWidget):
         self.disconnect_capture()
         if self.backend.currentText() in ("ADB", "MuMu IPC"):
             try:
-                adb = find_adb(self.adb_path.text())
+                self.adb_server = AdbServer(find_adb(self.adb_path.text()))
+                adb = self.adb_server
+                self.log(f"独立 ADB 服务：PID={adb.server.pid} | {adb.socket_spec}")
                 resolved = self.resolve_adb_device(adb)
                 if resolved is None:
+                    self.close_adb_server()
                     return
                 serial, game = resolved
                 displays = list_displays(adb, serial)
@@ -382,9 +398,12 @@ class App(QWidget):
                 finally:
                     self.adb_display.blockSignals(False)
                 self.select_adb_display()
+                if self.capture is None:
+                    self.disconnect_capture()
             except Exception as exc:
                 self.log(f"ADB 连接失败：{exc}")
                 logging.exception("ADB 连接异常")
+                self.disconnect_capture()
             return
         data = self.windows.currentData()
         if data is None:
@@ -662,4 +681,7 @@ def main():
     window = App()
     window.log("当前进程以管理员权限运行")
     window.show()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        window.disconnect_capture()
