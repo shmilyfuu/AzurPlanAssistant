@@ -3,7 +3,7 @@ from pathlib import Path
 import time
 from datetime import datetime
 
-from PySide6.QtCore import Qt, QTimer, Signal, QPoint
+from PySide6.QtCore import Qt, QTimer, Signal, QPoint, QSettings
 from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor
 from PySide6.QtWidgets import (
     QApplication, QWidget, QLabel, QPushButton, QComboBox, QVBoxLayout,
@@ -14,7 +14,7 @@ from . import __version__
 from .capture import WGCCapture, MSSCapture
 from .windows import game_windows, validate_window, foreground, click
 from .maa_input import MaaSession
-from .adb_input import ADBCapture, find_adb, connect_device
+from .adb_input import ADBCapture, find_adb, connect_device, list_displays
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -91,9 +91,14 @@ class App(QWidget):
         self.windows = QComboBox()
         self.backend = QComboBox()
         self.backend.addItems(["ADB", "WGC", "MSS"])
-        self.adb_address = QLineEdit("127.0.0.1:16384")
+        self.settings = QSettings("AzurPlanAssistant", "AzurPlanAssistant")
+        self.adb_session = None
+        self.adb_address = QLineEdit(self.settings.value("adb/address", "127.0.0.1:16384", type=str))
         self.adb_path = QLineEdit()
         self.adb_path.setPlaceholderText("adb.exe 完整路径（留空使用内置 ADB）")
+        self.adb_display = QComboBox()
+        self.adb_display.setPlaceholderText("连接后选择显示器")
+        self.adb_display.setEnabled(False)
         self.mode = QComboBox()
         self.delay = QSpinBox()
         self.delay.setRange(1, 15)
@@ -129,6 +134,7 @@ class App(QWidget):
         self.backend.currentIndexChanged.connect(self.backend_changed)
         self.adb_address.textEdited.connect(self.disconnect_capture)
         self.adb_path.textEdited.connect(self.disconnect_capture)
+        self.adb_display.currentIndexChanged.connect(self.select_adb_display)
         self.mode.currentIndexChanged.connect(self.mode_changed)
         layout = QVBoxLayout(self)
         top = QHBoxLayout()
@@ -138,6 +144,7 @@ class App(QWidget):
         adb_row = QHBoxLayout()
         adb_row.addWidget(self.adb_address)
         adb_row.addWidget(self.adb_path, 2)
+        adb_row.addWidget(self.adb_display, 2)
         self.adb_fields = QWidget()
         adb_row.setContentsMargins(0, 0, 0, 0)
         self.adb_fields.setLayout(adb_row)
@@ -200,7 +207,7 @@ class App(QWidget):
         self.cancel()
         self.maa.close()
 
-    def disconnect_capture(self, *_):
+    def disconnect_capture(self, *_, keep_adb=False):
         self.cancel()
         self.maa.close()
         self.after_test = None
@@ -218,6 +225,30 @@ class App(QWidget):
         self.preview.clear()
         self.coords.setText("点击预览选择坐标")
         self.status.setText("等待连接")
+        self.last_status = None
+        if not keep_adb:
+            self.adb_session = None
+            self.adb_display.blockSignals(True)
+            self.adb_display.clear()
+            self.adb_display.setEnabled(False)
+            self.adb_display.blockSignals(False)
+
+    def select_adb_display(self, *_):
+        display = self.adb_display.currentData()
+        if self.adb_session is None or display is None:
+            return
+        adb, serial = self.adb_session
+        self.disconnect_capture(keep_adb=True)
+        try:
+            self.capture = ADBCapture(adb, serial, display)
+            self.target = (serial, display.physical_id, display.logical_id)
+            self.settings.setValue("adb/address", serial)
+            self.settings.setValue(f"adb/display/{serial}", display.physical_id)
+            self.settings.sync()
+            self.log(f"ADB 显示器：{display.name} | 逻辑 ID={display.logical_id} | 物理 ID={display.physical_id}")
+        except Exception as exc:
+            self.log(f"ADB 显示器连接失败：{exc}")
+            logging.exception("ADB 显示器连接异常")
 
     def connect_capture(self):
         self.disconnect_capture()
@@ -225,9 +256,22 @@ class App(QWidget):
             try:
                 adb = find_adb(self.adb_path.text())
                 serial = connect_device(adb, self.adb_address.text())
-                self.capture = ADBCapture(adb, serial)
-                self.target = (serial,)
+                displays = list_displays(adb, serial)
+                self.adb_session = (adb, serial)
                 self.log(f"连接 ADB：{serial} | {adb}")
+                self.adb_display.blockSignals(True)
+                try:
+                    for display in displays:
+                        self.adb_display.addItem(display.label, display)
+                        self.log(f"发现显示器：{display.name} | 逻辑 ID={display.logical_id} | 物理 ID={display.physical_id}")
+                    remembered = self.settings.value(f"adb/display/{serial}", "", type=str)
+                    index = next((i for i, item in enumerate(displays)
+                                  if item.physical_id == remembered), 0)
+                    self.adb_display.setCurrentIndex(index)
+                    self.adb_display.setEnabled(True)
+                finally:
+                    self.adb_display.blockSignals(False)
+                self.select_adb_display()
             except Exception as exc:
                 self.log(f"ADB 连接失败：{exc}")
                 logging.exception("ADB 连接异常")
@@ -260,6 +304,8 @@ class App(QWidget):
                 else:
                     h, w = snap.pixels.shape[:2]
                     if snap is not self.snapshot:
+                        if android and self.snapshot is None:
+                            self.log(f"ADB 截图：{w} × {h} | 耗时={self.capture.last_capture_ms:.0f}ms")
                         if self.point_size is not None and self.point_size != (w, h):
                             self.cancel()
                             self.point = self.point_size = None
@@ -268,12 +314,19 @@ class App(QWidget):
                         self.preview.set_pixels(snap.pixels)
                         self.snapshot = snap
                     age = time.monotonic()-snap.timestamp
-                    focus = self.target[0] if android else ("前台" if foreground(hwnd) else "后台")
+                    focus = (f"{self.target[0]} | 显示器 {self.target[2]} | "
+                             f"{self.capture.last_capture_ms:.0f}ms" if android else
+                             ("前台" if foreground(hwnd) else "后台"))
                     self.status.setText(f"{self.backend.currentText()} | {w} × {h} | {focus} | 帧龄 {age:.1f}s")
                 self.last_status = None
             except Exception as exc:
                 message = str(exc)
                 self.status.setText(message)
+                if isinstance(self.capture, ADBCapture):
+                    self.cancel()
+                    self.snapshot = self.point = self.point_size = None
+                    self.preview.clear()
+                    self.coords.setText("等待有效安卓截图后重新取点")
                 if self.last_status != message:
                     self.log(message)
                     self.last_status = message

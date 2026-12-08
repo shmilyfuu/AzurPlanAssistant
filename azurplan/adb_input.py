@@ -1,5 +1,6 @@
 """Android capture and input through the local ADB server."""
 from pathlib import Path
+from dataclasses import dataclass
 import os
 import hashlib
 import tempfile
@@ -96,7 +97,7 @@ def find_adb(explicit=""):
     raise RuntimeError("未找到 adb.exe，请填写 MuMu 自带 adb.exe 的完整路径")
 
 
-def run_adb(adb, *args, timeout=8):
+def run_adb(adb, *args, timeout=8, include_stderr=False):
     try:
         result = subprocess.run([adb, *args], capture_output=True,
                                 timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW)
@@ -105,7 +106,7 @@ def run_adb(adb, *args, timeout=8):
     if result.returncode:
         message = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"ADB 执行失败：{message}")
-    return result.stdout
+    return (result.stdout, result.stderr) if include_stderr else result.stdout
 
 
 def connect_device(adb, address):
@@ -121,10 +122,57 @@ def connect_device(adb, address):
     return serial
 
 
+@dataclass(frozen=True)
+class AndroidDisplay:
+    physical_id: str
+    logical_id: int
+    name: str
+
+    @property
+    def label(self):
+        primary = "（主屏）" if self.logical_id == 0 else ""
+        return f"{self.name} | 显示器 {self.logical_id}{primary}"
+
+
+def parse_display_mapping(surface, display):
+    physical = {}
+    for line in surface.splitlines():
+        match = re.match(r"\s*Display\s+(\d+)\s+\(HWC display \d+\)", line)
+        if match:
+            name = re.search(r'displayName="([^"]*)"', line)
+            physical[match.group(1)] = name.group(1) if name else "Android"
+    logical = {}
+    for line in display.splitlines():
+        if "mBaseDisplayInfo=DisplayInfo{" not in line:
+            continue
+        ident = re.search(r'\bdisplayId\s*[=:]?\s*(\d+)', line)
+        unique = re.search(r'\buniqueId\s*[=:]?\s*"local:(\d+)"', line)
+        if ident and unique:
+            logical[unique.group(1)] = int(ident.group(1))
+    displays = [
+        AndroidDisplay(pid, logical[pid], name)
+        for pid, name in physical.items() if pid in logical
+    ]
+    return sorted(displays, key=lambda item: item.logical_id)
+
+
+def list_displays(adb, serial):
+    surface = run_adb(adb, "-s", serial, "shell", "dumpsys", "SurfaceFlinger",
+                      "--display-id").decode("utf-8", errors="replace")
+    display = run_adb(adb, "-s", serial, "shell", "dumpsys", "display").decode(
+        "utf-8", errors="replace")
+    result = parse_display_mapping(surface, display)
+    if not result:
+        raise RuntimeError("未找到可匹配的 Android 物理/逻辑显示器，请检查 ADB 显示器信息")
+    return result
+
+
 class ADBCapture:
-    def __init__(self, adb, serial):
+    def __init__(self, adb, serial, display):
         self.adb = adb
         self.serial = serial
+        self.display = display
+        self.last_capture_ms = 0.0
         self.lock = Lock()
         self.stop = Event()
         self.latest = None
@@ -133,10 +181,20 @@ class ADBCapture:
         self.worker.start()
 
     def _frame(self):
-        png = run_adb(self.adb, "-s", self.serial, "exec-out", "screencap", "-p")
+        png, stderr = run_adb(
+            self.adb, "-s", self.serial, "exec-out", "screencap",
+            "-d", self.display.physical_id, "-p", include_stderr=True)
+        if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise RuntimeError(
+                f"ADB 截图格式错误：显示器={self.display.logical_id} "
+                f"物理ID={self.display.physical_id} 字节={len(png)} "
+                f"文件头={png[:128]!r} stderr={stderr[:256]!r}")
         image = QImage.fromData(png, "PNG")
         if image.isNull():
-            raise RuntimeError("ADB 截图解码失败")
+            raise RuntimeError(
+                f"ADB 截图解码失败：显示器={self.display.logical_id} "
+                f"物理ID={self.display.physical_id} 字节={len(png)} "
+                f"文件头={png[:32]!r} stderr={stderr[:256]!r}")
         image = image.convertToFormat(QImage.Format.Format_BGR888)
         h, w = image.height(), image.width()
         stride = image.bytesPerLine()
@@ -150,6 +208,7 @@ class ADBCapture:
                 snap = self._frame()
                 with self.lock:
                     self.latest = snap
+                    self.last_capture_ms = (time.monotonic()-start)*1000
                     self.error = ""
             except Exception as exc:
                 with self.lock:
@@ -172,8 +231,13 @@ class ADBCapture:
         if (w, h) != expected_size or not (0 <= x < w and 0 <= y < h):
             raise RuntimeError("安卓画面尺寸或坐标已变化，请重新取点")
         start = time.monotonic()
-        run_adb(self.adb, "-s", self.serial, "shell", "input", "tap", str(x), str(y))
-        return (f"ADB {self.serial} tap={point} 尺寸={w}x{h} "
+        displays = list_displays(self.adb, self.serial)
+        if not any(item.physical_id == self.display.physical_id
+                   and item.logical_id == self.display.logical_id for item in displays):
+            raise RuntimeError("ADB 显示器映射已变化，请重新连接并取点")
+        run_adb(self.adb, "-s", self.serial, "shell", "input",
+                "-d", str(self.display.logical_id), "tap", str(x), str(y))
+        return (f"ADB {self.serial} 显示器={self.display.logical_id} tap={point} 尺寸={w}x{h} "
                 f"耗时={(time.monotonic()-start)*1000:.0f}ms")
 
     def close(self):
