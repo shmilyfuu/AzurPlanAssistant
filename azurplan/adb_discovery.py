@@ -62,25 +62,26 @@ def find_mumu_managers():
     return sorted(candidates, key=lambda path: str(path).lower())
 
 
+def manager_info(manager):
+    result = subprocess.run(
+        [str(manager), "info", "--vmindex", "all"],
+        cwd=manager.parent, capture_output=True, timeout=8,
+        creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        raise RuntimeError(f"MuMuManager 退出代码 {result.returncode}")
+    for encoding in ("utf-8-sig", "gb18030", "utf-16"):
+        try:
+            return json.loads(result.stdout.decode(encoding))
+        except (UnicodeError, ValueError):
+            continue
+    raise RuntimeError("无法解析 MuMu 实例 JSON")
+
+
 def discover_addresses(adb):
     addresses = {}
     for manager in find_mumu_managers():
         try:
-            result = subprocess.run(
-                [str(manager), "info", "--vmindex", "all"],
-                cwd=manager.parent, capture_output=True, timeout=8,
-                creationflags=subprocess.CREATE_NO_WINDOW)
-            if result.returncode:
-                raise RuntimeError(f"退出代码 {result.returncode}")
-            for encoding in ("utf-8-sig", "gb18030", "utf-16"):
-                try:
-                    payload = json.loads(result.stdout.decode(encoding))
-                    break
-                except (UnicodeError, ValueError):
-                    continue
-            else:
-                raise RuntimeError("无法解析实例 JSON")
-            addresses.update(parse_mumu_instances(payload))
+            addresses.update(parse_mumu_instances(manager_info(manager)))
             logging.info("MuMu 实例发现：%s | %s", manager, addresses)
         except (OSError, subprocess.TimeoutExpired, RuntimeError) as exc:
             logging.warning("MuMu 实例查询失败：%s | %s", manager, exc)

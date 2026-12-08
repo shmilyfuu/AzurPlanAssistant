@@ -192,12 +192,14 @@ def decode_raw_screencap(data):
 
 
 class ADBCapture:
+    default_format = "RAW"
+
     def __init__(self, adb, serial, display):
         self.adb = adb
         self.serial = serial
         self.display = display
         self.last_capture_ms = 0.0
-        self.capture_format = "RAW"
+        self.capture_format = self.default_format
         self.lock = Lock()
         self.stop = Event()
         self.latest = None
@@ -276,7 +278,7 @@ class ADBCapture:
                 with self.lock:
                     self.latest = None
                     self.error = str(exc)
-            period = 0.1 if self.capture_format == "RAW" else 0.4
+            period = {"RAW": 0.1, "IPC": 1/30}.get(self.capture_format, 0.4)
             self.stop.wait(max(0.005, period-(time.monotonic()-start)))
 
     def snapshot(self):

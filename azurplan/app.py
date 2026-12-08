@@ -17,6 +17,7 @@ from .maa_input import MaaSession
 from .adb_input import ADBCapture, find_adb, connect_device, list_displays
 from .local_settings import load_settings, save_settings, choose_display
 from .adb_discovery import discover_devices, query_game_displays
+from .nemu_ipc import NemuCapture
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -94,7 +95,7 @@ class App(QWidget):
         self.preview.picked.connect(self.pick)
         self.windows = QComboBox()
         self.backend = QComboBox()
-        self.backend.addItems(["ADB", "WGC", "MSS"])
+        self.backend.addItems(["ADB", "MuMu IPC", "WGC", "MSS"])
         self.legacy_settings = QSettings("AzurPlanAssistant", "AzurPlanAssistant")
         self.settings_error = None
         try:
@@ -193,7 +194,7 @@ class App(QWidget):
 
     def backend_changed(self, *_):
         self.disconnect_capture()
-        android = self.backend.currentText() == "ADB"
+        android = self.backend.currentText() in ("ADB", "MuMu IPC")
         self.timer.setInterval(50 if android else 250)
         self.windows.setVisible(not android)
         self.refresh_button.setVisible(not android)
@@ -202,7 +203,8 @@ class App(QWidget):
         self.hold_label.setVisible(not android)
         self.mode.clear()
         if android:
-            self.mode.addItem("ADB tap", "adb")
+            self.mode.addItem("IPC finger touch" if self.backend.currentText() == "MuMu IPC"
+                              else "ADB tap", "adb")
         else:
             self.mode.addItem("PostMessage（纯窗口消息）", "post")
             self.mode.addItem("混合点击（真实鼠标 + 消息）", "hybrid")
@@ -301,7 +303,10 @@ class App(QWidget):
         adb, serial = self.adb_session
         self.disconnect_capture(keep_adb=True)
         try:
-            self.capture = ADBCapture(adb, serial, display)
+            cls = NemuCapture if self.backend.currentText() == "MuMu IPC" else ADBCapture
+            self.capture = cls(adb, serial, display)
+            if isinstance(self.capture, NemuCapture):
+                self.log(f"MuMu IPC：{self.capture.description}")
             self.target = (serial, display.physical_id, display.logical_id)
             self.settings["adb_address"] = serial
             self.settings["adb_auto"] = self.adb_auto.isChecked()
@@ -323,7 +328,7 @@ class App(QWidget):
 
     def connect_capture(self):
         self.disconnect_capture()
-        if self.backend.currentText() == "ADB":
+        if self.backend.currentText() in ("ADB", "MuMu IPC"):
             try:
                 adb = find_adb(self.adb_path.text())
                 resolved = self.resolve_adb_device(adb)
@@ -390,7 +395,7 @@ class App(QWidget):
                         if android and (self.snapshot is None or
                                         self.last_capture_format != self.capture.capture_format):
                             self.last_capture_format = self.capture.capture_format
-                            self.log(f"ADB 截图：{self.last_capture_format} | {w} × {h} | 耗时={self.capture.last_capture_ms:.0f}ms")
+                            self.log(f"{self.backend.currentText()} 截图：{self.last_capture_format} | {w} × {h} | 耗时={self.capture.last_capture_ms:.0f}ms")
                         if self.point_size is not None and self.point_size != (w, h):
                             self.cancel()
                             self.point = self.point_size = None
@@ -401,7 +406,7 @@ class App(QWidget):
                         if android and self.adb_response is not None:
                             test_id, sent = self.adb_response
                             if snap.timestamp > sent:
-                                self.log(f"测试 {test_id}：ADB 命令完成至首张新预览 "
+                                self.log(f"测试 {test_id}：{self.backend.currentText()} 命令完成至首张新预览 "
                                          f"{(time.monotonic()-sent)*1000:.0f}ms")
                                 self.adb_response = None
                     age = time.monotonic()-snap.timestamp
@@ -426,7 +431,7 @@ class App(QWidget):
             if time.monotonic() >= deadline:
                 self.after_test = None
                 if self.adb_response is not None:
-                    self.log(f"测试 {test_id}：诊断等待期内未收到新的 ADB 预览")
+                    self.log(f"测试 {test_id}：诊断等待期内未收到新的安卓预览")
                     self.adb_response = None
                 self.save_test_frame(test_id, "after", newer_than=sent)
         if self.pending is not None:
@@ -456,7 +461,7 @@ class App(QWidget):
                         sent = time.monotonic()
                         self.adb_response = (test_id, sent)
                         self.log(f"测试 {test_id}：调度延迟={max(0, dispatch-deadline)*1000:.0f}ms | {detail}")
-                        self.log(f"测试 {test_id}：ADB 输入已完成，等待标记实际结果")
+                        self.log(f"测试 {test_id}：{self.backend.currentText()} 输入已完成，等待标记实际结果")
                     else:
                         before = foreground(target[0])
                         if mode.startswith("maa_"):
