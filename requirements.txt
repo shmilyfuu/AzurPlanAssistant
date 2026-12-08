@@ -4,3 +4,4 @@ windows-capture==2.0.1
 mss>=9,<11
 psutil>=5.9
 MaaFw==6.0.0
+rapidocr-onnxruntime==1.4.4

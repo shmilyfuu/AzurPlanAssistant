@@ -20,6 +20,7 @@ from .local_settings import load_settings, save_settings, choose_display
 from .adb_discovery import discover_devices, query_game_displays
 from .nemu_ipc import NemuCapture
 from .input_diagnostics import collect_input_state
+from .mill_dialog import MillDialog
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -32,6 +33,7 @@ class Preview(QWidget):
         self.setMinimumSize(480, 270)
         self.image = QPixmap()
         self.point = None
+        self.selection = None
         self.area = None
 
     def set_pixels(self, pixels):
@@ -43,6 +45,7 @@ class Preview(QWidget):
     def clear(self):
         self.image = QPixmap()
         self.point = None
+        self.selection = None
         self.area = None
         self.update()
 
@@ -60,6 +63,13 @@ class Preview(QWidget):
         oy = (self.height() - scaled.height()) // 2
         self.area = (ox, oy, scaled.width(), scaled.height())
         p.drawPixmap(ox, oy, scaled)
+        if self.selection is not None:
+            x0, y0, x1, y1 = self.selection
+            sx = scaled.width()/self.image.width()
+            sy = scaled.height()/self.image.height()
+            p.setPen(QPen(QColor("#ffda55"), 2))
+            p.drawRect(ox+round(x0*sx), oy+round(y0*sy),
+                       max(1, round((x1-x0)*sx)), max(1, round((y1-y0)*sy)))
         if self.point is not None:
             x = ox + round(self.point[0] * scaled.width() / self.image.width())
             y = oy + round(self.point[1] * scaled.height() / self.image.height())
@@ -142,6 +152,7 @@ class App(QWidget):
         self.test_button = QPushButton("延时点击一次")
         self.cancel_button = QPushButton("取消")
         self.save_button = QPushButton("保存截图")
+        self.mill_button = QPushButton("磨坊")
         self.success_button = QPushButton("本次成功")
         self.failure_button = QPushButton("本次失败")
         self.success_button.setEnabled(False)
@@ -153,6 +164,7 @@ class App(QWidget):
         self.test_button.clicked.connect(self.schedule)
         self.cancel_button.clicked.connect(self.cancel)
         self.save_button.clicked.connect(self.save)
+        self.mill_button.clicked.connect(self.open_mill)
         self.windows.currentIndexChanged.connect(self.disconnect_capture)
         self.backend.currentIndexChanged.connect(self.backend_changed)
         self.adb_address.textEdited.connect(self.disconnect_capture)
@@ -162,7 +174,7 @@ class App(QWidget):
         self.mode.currentIndexChanged.connect(self.mode_changed)
         layout = QVBoxLayout(self)
         top = QHBoxLayout()
-        for widget in (self.windows, self.refresh_button, self.backend, self.connect_button):
+        for widget in (self.windows, self.refresh_button, self.backend, self.connect_button, self.mill_button):
             top.addWidget(widget, 1 if widget is self.windows else 0)
         layout.addLayout(top)
         adb_row = QHBoxLayout()
@@ -609,6 +621,17 @@ class App(QWidget):
             self.log(f"测试 {test_id}：{phase} 已保存，帧龄={time.monotonic()-snap.timestamp:.2f}s")
         else:
             self.log(f"测试 {test_id}：{phase} 保存失败")
+
+    def open_mill(self):
+        if self.capture is None or self.snapshot is None:
+            self.log("请先连接游戏并获取有效画面")
+            return
+        if self.diagnostic_busy or self.after_test is not None:
+            self.log("请完成当前交互测试")
+            return
+        self.cancel()
+        dialog = MillDialog(self, Preview, self.capture)
+        dialog.exec()
 
     def save(self):
         if self.snapshot is None:
