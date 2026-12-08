@@ -1,6 +1,8 @@
 """Android capture and input through the local ADB server."""
 from pathlib import Path
 import os
+import hashlib
+import tempfile
 import re
 import shutil
 import subprocess
@@ -14,12 +16,65 @@ from PySide6.QtGui import QImage
 from .capture import Snapshot
 
 
+BUNDLED_DIR = Path(__file__).resolve().parents[1] / "vendor" / "adb"
+ADB_SHA256 = "56656270da132f44e9cb4fb86a12ba965635c80423d43dcdd944d9fec4ab4622"
+ADB_PARTS = 10
+ADB_DLLS = {
+    "AdbWinApi.dll": "dac0ae89f24462c36bcba061c6855e81aa309e97",
+    "AdbWinUsbApi.dll": "c5968bb0d96f1ffdece586f704199a697c8a9eee",
+}
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def bundled_adb():
+    executable = BUNDLED_DIR / "adb.exe"
+    parts = BUNDLED_DIR / "parts"
+    if not parts.is_dir() and not executable.is_file():
+        return None
+    for name, expected in ADB_DLLS.items():
+        dll = BUNDLED_DIR / name
+        if not dll.is_file():
+            raise RuntimeError(f"内置 ADB 缺少依赖：{name}，请重新更新仓库")
+        data = dll.read_bytes()
+        blob_hash = hashlib.sha1(f"blob {len(data)}\0".encode("ascii") + data).hexdigest()
+        if blob_hash != expected:
+            raise RuntimeError(f"内置 ADB 依赖完整性校验失败：{name}")
+    if executable.is_file() and _sha256(executable) == ADB_SHA256:
+        return str(executable)
+    fd, temp_name = tempfile.mkstemp(prefix="adb-", suffix=".tmp", dir=BUNDLED_DIR)
+    temporary = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            for i in range(ADB_PARTS):
+                part = parts / f"adb.{i:03d}"
+                if not part.is_file():
+                    raise RuntimeError(f"内置 ADB 缺少文件：{part.name}，请重新更新仓库")
+                with part.open("rb") as source:
+                    shutil.copyfileobj(source, output)
+        if _sha256(temporary) != ADB_SHA256:
+            raise RuntimeError("内置 ADB 完整性校验失败，请重新更新仓库")
+        os.replace(temporary, executable)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return str(executable)
+
+
 def find_adb(explicit=""):
     if explicit.strip():
         path = Path(explicit.strip().strip('"'))
         if path.is_file():
             return str(path.resolve())
         raise RuntimeError(f"ADB 文件不存在：{path}")
+    bundled = bundled_adb()
+    if bundled:
+        return bundled
     found = shutil.which("adb")
     if found:
         return found

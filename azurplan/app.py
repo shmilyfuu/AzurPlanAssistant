@@ -93,7 +93,7 @@ class App(QWidget):
         self.backend.addItems(["ADB", "WGC", "MSS"])
         self.adb_address = QLineEdit("127.0.0.1:16384")
         self.adb_path = QLineEdit()
-        self.adb_path.setPlaceholderText("adb.exe 完整路径（留空自动查找）")
+        self.adb_path.setPlaceholderText("adb.exe 完整路径（留空使用内置 ADB）")
         self.mode = QComboBox()
         self.delay = QSpinBox()
         self.delay.setRange(1, 15)

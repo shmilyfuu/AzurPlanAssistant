@@ -5,3 +5,5 @@ __pycache__/
 diagnostics/
 update.local.json
 debug/
+/vendor/adb/adb.exe
+/vendor/adb/adb-*.tmp
